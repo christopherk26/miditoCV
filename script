@@ -1,0 +1,279 @@
+#include <usbh_midi.h>
+#include <usbhub.h>
+#include <Wire.h>
+#include <Adafruit_MCP4725.h>
+
+// USB Host setup
+USB Usb;
+USBH_MIDI Midi(&Usb);
+
+// DAC setup
+Adafruit_MCP4725 dac;
+
+// MIDI to CV variables
+int currentNote = 0;
+bool gateState = false;
+unsigned long gateStartTime = 0;
+const int GATE_PIN = 2;  // Digital pin for gate output
+const int TRIGGER_PIN = 3;  // Digital pin for trigger output
+const int LED_PIN = 13;  // Built-in LED pin for MIDI activity indicator
+const int TRIGGER_LENGTH = 20;  // Trigger pulse length in ms
+
+// CV scaling constants
+const float VOLTS_PER_OCTAVE = 1.0;
+const int MIDI_NOTE_C4 = 60;  // Middle C
+const float DAC_MAX_VOLTAGE = 5.1;  // MCP4725 max output with 3.3V ref
+const int DAC_RESOLUTION = 4096;  // 12-bit DAC
+
+void setup() {
+  Serial.begin(9600);
+  
+  // Initialize USB Host
+  if (Usb.Init() == -1) {
+    Serial.println("USB Host Shield initialization failed!");
+    while (1); // Halt
+  }
+  
+  // Initialize DAC
+  if (!dac.begin(0x60)) {  // MCP4725 found at address 0x60
+    Serial.println("Failed to find MCP4725 DAC!");
+    while (1);
+  }
+  
+  Serial.println("MCP4725 DAC initialized successfully at 0x60!");
+  
+  // Setup digital pins
+  pinMode(GATE_PIN, OUTPUT);
+  pinMode(TRIGGER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);  // Built-in LED for MIDI activity
+  digitalWrite(GATE_PIN, LOW);
+  digitalWrite(TRIGGER_PIN, LOW);
+  digitalWrite(LED_PIN, LOW);  // Start with LED off
+  
+  // Set initial CV to 0V
+  dac.setVoltage(0, false);
+  
+  Serial.println("Arduino Uno MIDI to CV Converter Ready");
+  Serial.println("Connect USB MIDI device to USB Host Shield");
+  
+  // Flash LED 3 times to indicate startup
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(150);
+    digitalWrite(LED_PIN, LOW);
+    delay(150);
+  }
+}
+
+void loop() {
+  // Update USB Host
+  Usb.Task();
+  
+  // Handle trigger timing
+  if (digitalRead(TRIGGER_PIN) == HIGH && 
+      millis() - gateStartTime > TRIGGER_LENGTH) {
+    digitalWrite(TRIGGER_PIN, LOW);
+  }
+  
+  // Check for incoming MIDI messages
+  if (Midi) {
+    processMIDI();
+  }
+  
+  // Debug: Print USB device status every 5 seconds
+  static unsigned long lastStatusPrint = 0;
+  if (millis() - lastStatusPrint > 5000) {
+    printUSBStatus();
+    lastStatusPrint = millis();
+  }
+}
+
+void processMIDI() {
+  uint8_t inBuf[3];
+  uint8_t size;
+  
+  // Read MIDI message
+  do {
+    if ((size = Midi.RecvData(inBuf)) > 0) {
+      // Parse MIDI message
+      uint8_t msgType = inBuf[0] & 0xF0;
+      uint8_t channel = (inBuf[0] & 0x0F) + 1; // Convert to 1-16
+      uint8_t note = inBuf[1];
+      uint8_t velocity = inBuf[2];
+      
+      // Flash LED briefly for ANY MIDI activity
+      digitalWrite(LED_PIN, HIGH);
+      delay(50);  // Brief flash
+      
+      // Debug: Print all MIDI messages
+      Serial.print("MIDI: Type=0x");
+      Serial.print(msgType, HEX);
+      Serial.print(" Ch=");
+      Serial.print(channel);
+      Serial.print(" Data1=");
+      Serial.print(note);
+      Serial.print(" Data2=");
+      Serial.println(velocity);
+      
+      // Only respond to MIDI channel 1 (you can change this)
+      if (channel != 1) {
+        Serial.println("  -> Ignored (wrong channel)");
+        digitalWrite(LED_PIN, LOW);  // Turn off LED if ignored
+        return;
+      }
+      
+      switch (msgType) {
+        case 0x90: // Note On
+          if (velocity > 0) {
+            Serial.println("  -> Processing Note ON");
+            handleNoteOn(note, velocity);
+          } else {
+            Serial.println("  -> Processing Note OFF (velocity=0)");
+            handleNoteOff(note);
+          }
+          break;
+          
+        case 0x80: // Note Off
+          Serial.println("  -> Processing Note OFF");
+          handleNoteOff(note);
+          break;
+          
+        case 0xE0: // Pitch Bend
+          Serial.println("  -> Processing Pitch Bend");
+          handlePitchBend(note, velocity); // note=LSB, velocity=MSB
+          break;
+          
+        default:
+          Serial.println("  -> Unhandled MIDI message");
+          digitalWrite(LED_PIN, LOW);  // Turn off LED for unhandled messages
+          break;
+      }
+    }
+  } while (size > 0);
+}
+
+void handleNoteOn(byte note, byte velocity) {
+  currentNote = note;
+  
+  // Calculate CV voltage (1V/octave)
+  float cvVoltage = calculateCVVoltage(note);
+  
+  // Convert to DAC value and output
+  int dacValue = voltageToDAC(cvVoltage);
+  dac.setVoltage(dacValue, false);
+  
+  // Set gate high
+  digitalWrite(GATE_PIN, HIGH);
+  gateState = true;
+  
+  // Trigger pulse
+  digitalWrite(TRIGGER_PIN, HIGH);
+  gateStartTime = millis();
+  
+  // Keep LED on while note is playing
+  digitalWrite(LED_PIN, HIGH);
+  
+  // Debug output
+  Serial.print("Note ON: ");
+  Serial.print(note);
+  Serial.print(" (");
+  Serial.print(noteToName(note));
+  Serial.print(") CV: ");
+  Serial.print(cvVoltage, 3);
+  Serial.print("V DAC: ");
+  Serial.println(dacValue);
+}
+
+void handleNoteOff(byte note) {
+  // Only turn off gate if this was the current note
+  if (note == currentNote) {
+    digitalWrite(GATE_PIN, LOW);
+    gateState = false;
+    
+    // Turn off LED when note stops
+    digitalWrite(LED_PIN, LOW);
+    
+    // Reset CV to 0V when no notes are playing
+    dac.setVoltage(0, false);
+    currentNote = 0;
+    
+    Serial.print("Note OFF: ");
+    Serial.print(note);
+    Serial.print(" (");
+    Serial.print(noteToName(note));
+    Serial.println(") - CV reset to 0V");
+  }
+}
+
+void handlePitchBend(byte lsb, byte msb) {
+  // Combine 7-bit values into 14-bit pitch bend
+  int pitchBend = (msb << 7) | lsb;
+  
+  // Convert to semitone offset (-2 to +2 semitones typical)
+  float bendSemitones = (pitchBend - 8192) / 4096.0;
+  
+  // Calculate new CV voltage with bend
+  float cvVoltage = calculateCVVoltage(currentNote + bendSemitones);
+  int dacValue = voltageToDAC(cvVoltage);
+  dac.setVoltage(dacValue, false);
+  
+  // Brief LED flash for pitch bend
+  digitalWrite(LED_PIN, HIGH);
+  delay(25);
+  // LED state will be restored based on whether a note is currently playing
+  if (!gateState) {
+    digitalWrite(LED_PIN, LOW);
+  }
+  
+  Serial.print("Pitch Bend: ");
+  Serial.print(bendSemitones, 2);
+  Serial.print(" semitones, CV: ");
+  Serial.print(cvVoltage, 3);
+  Serial.println("V");
+}
+
+float calculateCVVoltage(float midiNote) {
+  // Calculate voltage for 1V/octave scaling
+  // MIDI note 60 (C4) = 0V (you can adjust this offset)
+  float octaves = (midiNote - MIDI_NOTE_C4) / 12.0;
+  float voltage = octaves * VOLTS_PER_OCTAVE;
+  
+  // Clamp to DAC range (0 to 3.3V for MCP4725 with 3.3V ref)
+  if (voltage < 0) voltage = 0;
+  if (voltage > DAC_MAX_VOLTAGE) voltage = DAC_MAX_VOLTAGE;
+  
+  return voltage;
+}
+
+int voltageToDAC(float voltage) {
+  // Convert voltage to 12-bit DAC value
+  int dacValue = (voltage / DAC_MAX_VOLTAGE) * (DAC_RESOLUTION - 1);
+  if (dacValue < 0) dacValue = 0;
+  if (dacValue >= DAC_RESOLUTION) dacValue = DAC_RESOLUTION - 1;
+  return dacValue;
+}
+
+String noteToName(int midiNote) {
+  String noteNames[] = {"C", "C#", "D", "D#", "E", "F", 
+                       "F#", "G", "G#", "A", "A#", "B"};
+  int octave = (midiNote / 12) - 1;
+  int noteIndex = midiNote % 12;
+  return noteNames[noteIndex] + String(octave);
+}
+
+void printUSBStatus() {
+  Serial.println("=== USB Status ===");
+  Serial.println("USB Host Active: YES");
+  
+  Serial.print("MIDI Device: ");
+  if (Midi) {
+    Serial.println("CONNECTED");
+  } else {
+    Serial.println("NOT CONNECTED");
+  }
+  
+  Serial.print("DAC Status: ");
+  Serial.println("OK (init confirmed)");
+  
+  Serial.println("==================");
+}
